@@ -18,6 +18,7 @@ const PYRIGHT_DEFAULT_EXCLUDES = [
     '**/node_modules'
     '**/__pycache__'
     '**/.venv'
+    '**/.cache'
     '**/dist'
     '**/build'
 ]
@@ -243,8 +244,10 @@ def capture [command: string, arguments: list<string>]: nothing -> record {
 def strip-terminal-codes [value: string]: nothing -> string {
     $value
     | str replace --all --regex '\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)' ''
-    | str replace --all --regex '\x1b\[[0-9;?]*[ -/]*[@-~]' ''
-    | str replace --all --regex '[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]' ''
+    | str replace --all --regex '\u{009d}[^\x07\u{009c}]*(?:\x07|\u{009c})' ''
+    | str replace --all --regex '\x1b\[[0-?]*[ -/]*[@-~]' ''
+    | str replace --all --regex '\u{009b}[0-?]*[ -/]*[@-~]' ''
+    | str replace --all --regex '[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u{0080}-\u{009f}]' ''
 }
 
 def record-output [text: string] {
@@ -252,6 +255,42 @@ def record-output [text: string] {
     if $output_file == null or ($text | is-empty) { return }
     let previous = if ($output_file | path exists) { open --raw $output_file } else { '' }
     ($previous + (strip-terminal-codes $text) + (char nl)) | save --force $output_file
+}
+
+# These warnings only repeat that a gocritic check is already enabled. Keep
+# every other warning, and leave the unfiltered output in the job log.
+def report-tool-output [name: string, text: string]: nothing -> string {
+    if $name != 'golangci-lint' { return $text }
+    let lines = $text | lines
+    let is_redundant = {|line|
+        (($line | str starts-with 'level=warning msg="[linters_context] gocritic: no need to enable check ')
+        and ($line | str ends-with "it's already enabled\"")
+        and (not ($line | str contains '.cache/quality-gate/')))
+    }
+    let removed = $lines | where {|line| do $is_redundant $line } | length
+    if $removed == 0 { return $text }
+    let kept = $lines | where {|line| not (do $is_redundant $line) }
+    ($kept | append $'[($removed) redundant gocritic configuration warnings omitted; see job log.]') | str join (char nl)
+}
+
+def finding-description [name: string]: nothing -> string {
+    match $name {
+        'go build' => 'Go compilation reported errors. Review the compiler diagnostics below.'
+        'go vet' => 'Go vet reported issues. Review the diagnostics below.'
+        'golangci-lint' => 'Go lint reported issues. Review the diagnostics below.'
+        'go test' => 'Go tests did not pass. Review the build and test diagnostics below.'
+        'ruff check' => 'Python lint reported issues. Review the rule and location below.'
+        'complexipy' => 'Python complexity checks reported issues. Review the function and limit below.'
+        'oxlint' => 'TypeScript lint reported issues. Review the rule and location below.'
+        'basedpyright' => 'Python typecheck reported errors. Review the diagnostics below.'
+        'tsc' | 'vue-tsc' => 'TypeScript typecheck reported errors. Review the diagnostics below.'
+        'uv pytest' | 'npm test' | 'pnpm test' => 'The project test command did not pass. Review the diagnostics below.'
+        _ => (if ($name | str ends-with 'ast-grep rules') {
+            'Structural checks reported issues. Review the rule guidance and location below.'
+        } else {
+            'The check reported failures. Review the diagnostics below.'
+        })
+    }
 }
 
 # A check reports `finding` only when the tool exits with one of `finding-codes`
@@ -265,6 +304,7 @@ def run-check [
     --finding-codes: list<int>
     --any-failure-is-finding
     --engine-markers: list<string>
+    --record-on-failure
 ] {
     log info $'Running ($name)...'
     let result = capture $command $arguments
@@ -272,12 +312,12 @@ def run-check [
     if ($result.stdout | is-not-empty) {
         let output = ($result.stdout | str trim)
         print $output
-        record-output $output
+        if (not $record_on_failure) or $result.exit_code != 0 { record-output (report-tool-output $name $output) }
     }
     if ($result.stderr | is-not-empty) {
         let output = ($result.stderr | str trim)
         print -e $output
-        record-output $output
+        if (not $record_on_failure) or $result.exit_code != 0 { record-output (report-tool-output $name $output) }
     }
     if $result.exit_code != 0 {
         let codes = $finding_codes | default [1]
@@ -290,13 +330,20 @@ def run-check [
         } else {
             'engine'
         }
-        error make {
-            msg: $'($category): ($name) failed with exit code ($result.exit_code)'
+        let explanation = if $category == engine and $name in ['uv sync' 'npm ci' 'pnpm install'] {
+            'Dependency installation did not complete. Check the execution environment and diagnostics below.'
+        } else if $category == engine {
+            'The command could not complete. Check the execution environment and diagnostics below.'
+        } else {
+            finding-description $name
         }
+        error make {msg: $'($category): ($name): ($explanation) Exit code: ($result.exit_code).'}
     }
 }
 
 def format-check-failure [tool: string, result: record, message: string] {
+    record-output ($result.stdout | str trim)
+    record-output ($result.stderr | str trim)
     if $result.exit_code == 1 {
         error make {msg: $'finding: ($message)'}
     }
@@ -517,7 +564,7 @@ def sync-python []: nothing -> nothing {
         log info 'uv dependencies are up to date; skipping uv sync.'
     } else {
         with-env {UV_PROJECT_ENVIRONMENT: $venv} {
-            run-check 'uv sync' uv [sync --locked --all-groups] --finding-codes []
+            run-check 'uv sync' uv [sync --locked --all-groups] --finding-codes [] --record-on-failure
         }
         mkdir $venv
         $fingerprint | save --force $marker
@@ -921,9 +968,9 @@ def install-node-dependencies []: nothing -> nothing {
     cd $lock_directory
     try {
         if $manager == npm {
-            run-check 'npm ci' npm [ci] --finding-codes []
+            run-check 'npm ci' npm [ci] --finding-codes [] --record-on-failure
         } else {
-            run-check 'pnpm install' pnpm [install --frozen-lockfile] --finding-codes []
+            run-check 'pnpm install' pnpm [install --frozen-lockfile] --finding-codes [] --record-on-failure
         }
         mkdir ($lock_directory | path join node_modules)
         $fingerprint | save --force $marker
@@ -1361,7 +1408,8 @@ def run-language-ci [language: string] {
         }
     }
 
-    print-console-summary $'($normalized) hook checks' $scope $results
+    let cgo_notice = go-cgo-notice $scope $results
+    print-console-summary $'($normalized) hook checks' $scope $results $cgo_notice
     let failures = $results | where status == failure
     if not ($failures | is-empty) {
         let failure_count = ($failures | length)
@@ -1398,7 +1446,9 @@ def fix-language [language: string] {
         }
         # Each project is fixed with the scope it is checked with, so the file
         # lists, exclusions and nested projects are those of that project.
-        with-env {QUALITY_GATE_PROJECT_DIR: $directory, QUALITY_GATE_ROOT: $root} {
+        let environment = {QUALITY_GATE_PROJECT_DIR: $directory, QUALITY_GATE_ROOT: $root}
+        let environment = if $normalized == go { $environment | insert CGO_ENABLED '0' } else { $environment }
+        with-env $environment {
             cd $directory
             match $normalized {
                 python => {
@@ -1441,9 +1491,7 @@ def fix-language [language: string] {
 
 def report-language-checks [title: string, language: string, commands: list<list<string>>] {
     let run = run-language-checks $language $commands
-    print-console-summary $title $run.scope $run.results
-    write-summary $title $run.scope $run.results
-    write-junit $title $run.scope $run.results
+    write-reports $title $run.scope $run.results
     let failures = $run.results | where status == failure
 
     if ($run.results | is-empty) {
@@ -1473,16 +1521,16 @@ def check-fix [directory: path, verb: string, language: string, check: string]: 
         [lint python ruff] => 'qg fix python  # applies the safe fixes; fix the remaining findings by hand'
         [lint python complexipy] => 'Reduce the cognitive complexity of the reported functions (limit 15), then run `qg lint python`'
         [typecheck python basedpyright] => 'Fix the reported type errors, then run `qg typecheck python`'
-        [lint python strlint] => 'Fix the reported structural findings, then run `qg strlint python`'
+        [lint python strlint] => 'Follow the guidance for each structural rule, then run `qg strlint python`'
         [format go gofumpt] => 'qg fix go'
         [format go goimports] => 'qg fix go'
         [lint go golangci] => 'Fix the reported findings, then run `qg lint go`'
-        [lint go strlint] => 'Fix the reported structural findings, then run `qg strlint go`'
-        [lint go vet] => 'go vet ./...'
-        [typecheck go build] => 'go build ./...'
+        [lint go strlint] => 'Follow the guidance for each structural rule, then run `qg strlint go`'
+        [lint go vet] => 'Address the vet diagnostics, then rerun `go vet ./...`'
+        [typecheck go build] => 'Fix the compiler diagnostics, then rerun `go build ./...`'
         [format typescript oxfmt] => 'qg fix typescript'
         [lint typescript oxlint] => 'Fix the reported findings, then run `qg lint typescript`'
-        [lint typescript strlint] => 'Fix the reported structural findings, then run `qg strlint typescript`'
+        [lint typescript strlint] => 'Follow the guidance for each structural rule, then run `qg strlint typescript`'
         [typecheck typescript tsc] => 'Fix the reported type errors, then run `qg typecheck typescript`'
         [test python pytest] => 'uv run pytest'
         [test go test] => 'go test ./...'
@@ -1536,7 +1584,11 @@ Diagnostics:
         status: $result.status
         category: $result.category
         error: $error
-        fix: (check-fix $directory $verb $language $check)
+        fix: (if $result.category == engine {
+            'Check the execution environment and the diagnostic above, then rerun this check.'
+        } else {
+            check-fix $directory $verb $language $check
+        })
     }
 }
 
@@ -1558,7 +1610,84 @@ def result-project [result: record, scope: string]: nothing -> string {
     if ($relative | is-empty) or $relative == '.' { '.' } else { $relative }
 }
 
-def print-console-summary [title: string, scope: string, results: list<record>] {
+# `go list` loads metadata without compiling. Comparing both settings also
+# finds packages that disappear entirely when cgo is disabled. Only project
+# files are reported; dependency files and paths explicitly excluded by the
+# consumer are outside this list.
+def go-list-metadata [directory: path, cgo: string]: nothing -> record {
+    let result = try {
+        with-env {CGO_ENABLED: $cgo} {
+            cd $directory
+            capture go [list -e '-json=Dir,GoFiles,CgoFiles,TestGoFiles,XTestGoFiles,Error,Incomplete' ./...]
+        }
+    } catch { return {ok: false, files: []} }
+    if $result.exit_code != 0 { return {ok: false, files: []} }
+    let text = $result.stdout | str trim
+    # With cgo disabled all packages may legitimately disappear. An empty
+    # cgo-enabled result cannot establish whether the inspection succeeded.
+    if ($text | is-empty) { return {ok: ($cgo == '0'), files: []} }
+    let json = $text | str replace --all --regex '(?m)^}\r?\n\{' "},\n{"
+    let packages = try { $'[($json)]' | from json } catch { return {ok: false, files: []} }
+    let files = try {
+        $packages | each {|pkg|
+            let directory = $pkg.Dir? | default ''
+            if ($directory | is-empty) {
+                []
+            } else {
+                let names = ($pkg.GoFiles? | default []) ++ ($pkg.CgoFiles? | default []) ++ ($pkg.TestGoFiles? | default []) ++ ($pkg.XTestGoFiles? | default [])
+                $names | each {|name| $directory | path join $name | path expand }
+            }
+        } | flatten | uniq
+    } catch { return {ok: false, files: []} }
+    let incomplete = $packages | any {|pkg| ($pkg.Dir? | default '' | is-empty) or ($pkg.Error? | default null) != null or ($pkg.Incomplete? | default false) }
+    {ok: (not $incomplete), files: $files}
+}
+
+def go-cgo-notice [scope: path, results: list<record>]: nothing -> string {
+    let projects = $results | where language == go
+        | where {|row| $row.check in ['lint:go:golangci' 'lint:go:vet' 'typecheck:go:build' 'test:go:test'] }
+        | get project | uniq
+    if ($projects | is-empty) { return '' }
+    let checks = $projects | each {|directory|
+        let project = $directory | path relative-to $scope
+        try {
+            let enabled = go-list-metadata $directory '1'
+            let disabled = go-list-metadata $directory '0'
+            let project_files = with-env {QUALITY_GATE_PROJECT_DIR: $directory, QUALITY_GATE_ROOT: $scope} {
+                quality-gate-files [go] --language go | each {|file| $directory | path join $file | path expand }
+            }
+            let omitted = $enabled.files | where {|file|
+                $file not-in $disabled.files and $file in $project_files
+            } | each {|file| $file | path relative-to $scope }
+            {project: $project, ok: ($enabled.ok and $disabled.ok), files: $omitted}
+        } catch { {project: $project, ok: false, files: []} }
+    }
+    let files = $checks | get files | flatten | uniq | sort
+    let unavailable = $checks | where ok == false | get project | each {|p| if ($p | is-empty) { '.' } else { $p } }
+    let lines = [
+        'Go checks use CGO_ENABLED=0. The following project files selected only with cgo enabled are not compiled, vetted or tested (format and structural checks may still inspect them):'
+        (if ($files | is-empty) { 'None detected.' } else { $files | each {|file| $'- ($file)' } | str join (char nl) })
+        (if ($unavailable | is-empty) { '' } else { $'WARNING: cgo file detection was incomplete for: ($unavailable | str join ", "). Review these projects manually.' })
+    ]
+    $lines | where {|line| ($line | is-not-empty) } | str join (char nl)
+}
+
+def write-reports [title: string, scope: string, results: list<record>] {
+    let cgo_notice = go-cgo-notice $scope $results
+    print-console-summary $title $scope $results $cgo_notice
+    write-summary $title $scope $results $cgo_notice
+    write-junit $title $scope $results $cgo_notice
+}
+
+def cgo-markdown-notice [notice: string]: nothing -> string {
+    let text = strip-terminal-codes $notice
+    let runs = $text | parse --regex '(?<ticks>`{3,})' | get ticks
+    let width = if ($runs | is-empty) { 3 } else { 1 + ($runs | each {|run| $run | str length } | math max) }
+    let fence = '`' | fill --width $width --character '`'
+    [$'($fence)text' $text $fence] | str join (char nl)
+}
+
+def print-console-summary [title: string, scope: string, results: list<record>, cgo_notice: string = ''] {
     let failures = $results | where status == failure
     let revision = $env.QUALITY_GATE_REVISION? | default 'unknown'
     print ''
@@ -1568,6 +1697,7 @@ def print-console-summary [title: string, scope: string, results: list<record>] 
     print $'Mode: (if (report-only) { "report-only" } else { "blocking" })'
     let exclusions = quality-gate-exclude-patterns
     print $'Exclusions: (if ($exclusions | is-empty) { "none" } else { $exclusions | str join ", " })'
+    if ($cgo_notice | is-not-empty) { print $cgo_notice }
     print ''
     print '| Project | Language | Check | Category | Outcome |'
     print '| --- | --- | --- | --- | --- |'
@@ -1593,7 +1723,75 @@ def print-console-summary [title: string, scope: string, results: list<record>] 
     print ''
 }
 
-def write-summary [title: string, scope: string, results: list<record>] {
+# The full diagnostic remains in the JUnit artifact and job log. Without a
+# JUnit destination, do not truncate: a local user must not lose diagnostics.
+def summary-diagnostic [message: string]: nothing -> string {
+    let junit = $env.QUALITY_GATE_JUNIT_FILE? | default ''
+    mut limit = 32768
+    if ($junit | is-empty) or (($message | str length) <= $limit) { return $message }
+    let file = $junit | path basename
+    let bytes = $message | into binary
+    mut prefix = $bytes | bytes at 0..<$limit
+    # Nushell's string slicing is byte-based and can replace a partial UTF-8
+    # character. Back off to a boundary without altering legitimate U+FFFDs.
+    while (($prefix | decode utf-8 | into binary) != $prefix) {
+        $limit = $limit - 1
+        $prefix = $bytes | bytes at 0..<$limit
+    }
+    $"($prefix | decode utf-8)\n\n[Diagnostic truncated in this summary; see the full JUnit artifact ($file) or the job log.]"
+}
+
+def markdown-text-block [text: string]: nothing -> string {
+    let runs = $text | parse --regex '(?<ticks>`{3,})' | get ticks
+    let width = if ($runs | is-empty) { 3 } else { 1 + ($runs | each {|run| $run | str length } | math max) }
+    let fence = '`' | fill --width $width --character '`'
+    [$'($fence)text' $text $fence] | str join (char nl)
+}
+
+# The tools do not share a structured diagnostic format. Count only recognized
+# headers in failed lint checks; this is a convenience, never a verdict.
+def lint-diagnostic-counts [scope: path, results: list<record>]: nothing -> list<string> {
+    let entries = $results
+    | where status == failure and category == finding
+    | each {|result|
+        let project = result-project $result $scope
+        let matches = match $result.check {
+            'lint:typescript:oxlint' => {
+                $result.error | parse --regex '(?m)^[ \t]*(?<severity>×|⚠)[ \t]+(?<rule>[A-Za-z0-9_-]+\([A-Za-z0-9_./-]+\)):'
+                | each {|entry| {rule: $entry.rule, severity: (if $entry.severity == '×' { 'error' } else { 'warning' })} }
+            }
+            'lint:python:ruff' => {
+                $result.error | parse --regex '(?m)^(?<rule>[A-Z][A-Z0-9]{1,12}[0-9])(?:[ \t]+\[\*\])?[ \t]'
+                | each {|entry| {rule: $entry.rule, severity: 'unspecified'} }
+            }
+            'lint:go:golangci' => {
+                $result.error | parse --regex '(?m)^[^\s:]+\.go:[0-9]+:[0-9]+:[^\n]*\((?<rule>[A-Za-z][A-Za-z0-9_-]+)\)[ \t]*$'
+                | each {|entry| {rule: $entry.rule, severity: 'unspecified'} }
+            }
+            _ => []
+        }
+        $matches | each {|entry| $entry | insert project $project | insert check $result.check }
+    } | flatten
+    if ($entries | is-empty) { return [] }
+    let grouped = $entries | group-by project check rule severity --to-table
+        | each {|group| $group | insert count ($group.items | length) | reject items }
+        | sort-by --reverse count
+    let shown = $grouped | first 20
+        | each {|entry| $'| `($entry.project)` | `($entry.check)` | `($entry.rule)` | ($entry.severity) | ($entry.count) |' }
+    [
+        '## Diagnostic counts'
+        ''
+        'Parsed from recognized diagnostic headers in failed lint checks; counts may be incomplete. The full diagnostics remain authoritative.'
+        ''
+        '| Project | Check | Rule | Severity | Count |'
+        '| --- | --- | --- | --- | ---: |'
+        ($shown | str join (char nl))
+        (if ($grouped | length) > 20 { "\nOnly the 20 most frequent groups are shown." } else { '' })
+        ''
+    ]
+}
+
+def write-summary [title: string, scope: string, results: list<record>, cgo_notice: string = ''] {
     let summary_file = ($env.QUALITY_GATE_SUMMARY_FILE? | default null)
     if $summary_file == null { return }
 
@@ -1608,24 +1806,26 @@ def write-summary [title: string, scope: string, results: list<record>] {
     } else {
         $failures | each {|failure|
             let display_project = result-project $failure $scope
+            let diagnostic = markdown-text-block (summary-diagnostic $failure.error)
+            let fix = markdown-text-block $failure.fix
             $'### `($display_project)` / ($failure.language) / `($failure.check)`
 
 Category: `($failure.category)`
 Failure:
 
-```text
-($failure.error)
-```
+($diagnostic)
 
 How to fix it:
 
-```text
-($failure.fix)
-```'
+($fix)'
         }
     }
     let revision = $env.QUALITY_GATE_REVISION? | default 'unknown'
     let mode = if (report-only) { 'report-only' } else { 'blocking' }
+    let qg_note = if ($failures | any {|entry| $entry.fix | str contains 'qg ' }) {
+        let ref = if $revision =~ '^[a-fA-F0-9]{40}$' { $revision } else { '<release-tag>' }
+        $'> `qg` is available with the Quality Gate devenv profile. Without it, run the same arguments with `nix run github:prefeitura-rio/flakes/($ref)#quality-gate -- <arguments>`.'
+    } else { '' }
     let content = [
         $'# Quality Gate — ($title)'
         ''
@@ -1633,21 +1833,27 @@ How to fix it:
         $'Revision: `($revision)`'
         $'Mode: `($mode)`'
         $'Exclusions: (if ((quality-gate-exclude-patterns) | is-empty) { "none" } else { (quality-gate-exclude-patterns | str join ", ") })'
+        (if ($cgo_notice | is-empty) { '' } else { ['' '## Go cgo coverage' '' (cgo-markdown-notice $cgo_notice)] | str join (char nl) })
         (if (report-only) { '> REPORT-ONLY: failures are reported but do not block this execution.' } else { '' })
         ''
         '| Project | Language | Check | Category | Outcome |'
         '| --- | --- | --- | --- | --- |'
         ($rows | str join (char nl))
         ''
+        (lint-diagnostic-counts $scope $results | str join (char nl))
         '## Failure details'
         ''
         ($details | str join (char nl + char nl))
         ''
+        $qg_note
+        ''
     ] | str join (char nl)
-    $content | save --force $summary_file
+    # Sanitize at the final boundary as well as at capture, including metadata
+    # and unexpected error messages. Keep UTF-8 diagnostic characters intact.
+    (strip-terminal-codes $content) | save --force $summary_file
 }
 
-def write-junit [title: string, scope: string, results: list<record>] {
+def write-junit [title: string, scope: string, results: list<record>, cgo_notice: string = ''] {
     let junit_file = ($env.QUALITY_GATE_JUNIT_FILE? | default null)
     if $junit_file == null { return }
 
@@ -1678,6 +1884,7 @@ How to fix:
         $'<testsuites name="(xml-escape $title)" tests="($results | length)" failures="($failures)">'
         $'  <testsuite name="(xml-escape $title)" tests="($results | length)" failures="($failures)">'
         ($testcases | str join (char nl))
+        (if ($cgo_notice | is-empty) { '' } else { $'    <system-out><![CDATA[(xml-cdata $cgo_notice)]]></system-out>' })
         '  </testsuite>'
         '</testsuites>'
         ''
@@ -1718,9 +1925,7 @@ def run-category [category: string] {
     }
     let run = run-category-checks $category
     let title = ($category | str capitalize)
-    print-console-summary $title $run.scope $run.results
-    write-summary $title $run.scope $run.results
-    write-junit $title $run.scope $run.results
+    write-reports $title $run.scope $run.results
     let failures = $run.results | where status == failure
     if ($run.results | is-empty) {
         log warning $'No ($category) checks apply to the discovered projects.'
@@ -1768,9 +1973,7 @@ def detect [] {
 
 def test [] {
     let run = run-category-checks test
-    print-console-summary 'Tests' $run.scope $run.results
-    write-summary 'Tests' $run.scope $run.results
-    write-junit 'Tests' $run.scope $run.results
+    write-reports 'Tests' $run.scope $run.results
     let failures = $run.results | where status == failure
     if ($run.results | is-empty) {
         error make {msg: 'No test runner was found for the discovered projects.'}
@@ -1793,9 +1996,7 @@ def ci [] {
         $results = ($results | append $run.results)
         $directories = (($directories | append $run.directories) | uniq)
     }
-    print-console-summary 'All static checks' $scope $results
-    write-summary 'All static checks' $scope $results
-    write-junit 'All static checks' $scope $results
+    write-reports 'All static checks' $scope $results
     let failures = $results | where status == failure
     if not ($failures | is-empty) {
         let failure_count = ($failures | length)
@@ -1809,7 +2010,13 @@ def ci [] {
 
 def run-command [verb: string, language: string, check: string] {
     cd (project)
+    let environment = if $language == go { {CGO_ENABLED: '0'} } else { {} }
+    with-env $environment {
+        run-command-inner $verb $language $check
+    }
+}
 
+def run-command-inner [verb: string, language: string, check: string] {
     match [$verb $language $check] {
         [format python ruff] => (format-python)
         [lint python ruff] => (lint-python)
@@ -1895,6 +2102,16 @@ def main [verb?: string, language?: string, check?: string] {
     if $verb == null or $language == null or $check == null {
         print 'Usage: quality-gate.nu ci | detect | category <format|lint|strlint|typecheck> | test | <format|lint> <python|go|typescript> <check> | <format|lint|strlint|typecheck|tests> <py|python|go|ts|typescript>'
         exit 2
+    }
+    # Individual checks bypass the aggregate report, so show their cgo notice
+    # here instead. Formatting and structural checks still inspect those files.
+    let name = $'($verb):($language):($check)'
+    if $language == go and $name in ['lint:go:golangci' 'lint:go:vet' 'typecheck:go:build'] {
+        let scope = project
+        if (($scope | path join go.mod) | path exists) {
+            let notice = go-cgo-notice $scope [{project: $scope, language: go, check: $name}]
+            if ($notice | is-not-empty) { print $notice }
+        }
     }
     run-command $verb $language $check
 }

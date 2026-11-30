@@ -23,6 +23,23 @@ def check-name [name: string]: nothing -> string {
     }
 }
 
+# Keep the classification proof compact even when a tool emits megabytes of
+# diagnostics. The complete message remains available in the GitLab artifact.
+def summarize-reason [message: string]: nothing -> string {
+    if ($message | str length) > 1024 {
+        let bytes = $message | into binary
+        mut limit = 1024
+        mut prefix = $bytes | bytes at 0..<$limit
+        while (($prefix | decode utf-8 | into binary) != $prefix) {
+            $limit = $limit - 1
+            $prefix = $bytes | bytes at 0..<$limit
+        }
+        $"($prefix | decode utf-8)\n[truncated; see GitLab job artifact]"
+    } else {
+        $message
+    }
+}
+
 def classify-testcase [job: record, testcase: record]: nothing -> record {
     let raw_name = $testcase.attributes.name? | default $job.name
     let name = check-name $raw_name
@@ -38,7 +55,10 @@ def classify-testcase [job: record, testcase: record]: nothing -> record {
         } else {
             'engine'
         }
-        { name: $name, qualified: $raw_name, job: $job.name, status: $job.status, category: $category, reason: $message }
+        # Inspect the full diagnostic before truncating the proof. The cache can
+        # otherwise satisfy an expected finding while hiding a broken check.
+        let cache_diagnostic = $message | str contains '.cache/quality-gate/'
+        { name: $name, qualified: $raw_name, job: $job.name, status: $job.status, category: $category, reason: (summarize-reason $message), cache_diagnostic: $cache_diagnostic }
     }
 }
 
@@ -84,6 +104,7 @@ export def evaluate [expectation: record, jobs: list<record>]: nothing -> record
     }
     let unexpected_skipped = $classified | where status == skipped and job not-in $expected_skipped
     let inconclusive = $classified | where category == inconclusive
+    let cache_diagnostics = $classified | where {|row| $row.cache_diagnostic? | default false }
     let healthy = (
         ($missing_jobs | is-empty)
         and ($missing_checks | is-empty)
@@ -92,6 +113,7 @@ export def evaluate [expectation: record, jobs: list<record>]: nothing -> record
         and ($unexpected_findings | is-empty)
         and ($unexpected_skipped | is-empty)
         and ($inconclusive | is-empty)
+        and ($cache_diagnostics | is-empty)
     )
     {
         healthy: $healthy
@@ -102,6 +124,7 @@ export def evaluate [expectation: record, jobs: list<record>]: nothing -> record
         unexpected_findings: $unexpected_findings
         unexpected_skipped: $unexpected_skipped
         inconclusive: $inconclusive
+        cache_diagnostics: $cache_diagnostics
         jobs: $classified
     }
 }

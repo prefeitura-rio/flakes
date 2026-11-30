@@ -277,3 +277,58 @@ def test_the_category_is_read_only_from_the_start_of_the_message [] {
         assert equal ($result.engine_failures | length) 1 $case.name
     }
 }
+
+@test
+def test_large_diagnostics_are_bounded_without_changing_classification [] {
+    let body = (0..2047 | each { 'x' | fill --width 1024 --character 'x' } | str join)
+    let expectation = {required_jobs: ['quality-gate:lint'], expected_findings: ['lint:python:ruff'], expected_skipped: []}
+    for category in [finding engine] {
+        let message = $'Category: ($category) ($body)'
+        let report = $'<testsuites><testsuite><testcase name=". / lint:python:ruff"><failure message="($message)">diagnostics</failure></testcase></testsuite></testsuites>'
+        let result = evaluate $expectation [{name: 'quality-gate:lint', status: failed, junit: $report}]
+        let classified = $result.jobs | first
+        assert equal $classified.category $category
+        assert equal $result.healthy ($category == 'finding')
+        assert (($classified.reason | str length) < 1100)
+        assert ($classified.reason | str ends-with '[truncated; see GitLab job artifact]')
+    }
+}
+
+@test
+def test_short_diagnostics_are_preserved [] {
+    let job = {name: 'quality-gate:lint', status: failed, junit: (junit '. / lint:python:ruff' finding)}
+    assert equal (classify-job $job | first | get reason) 'Category: finding'
+}
+
+@test
+def test_canary_reason_truncation_does_not_split_utf8 [] {
+    let header = 'Category: finding ação� '
+    let padding = 'x' | fill --width (1023 - ($header | str length)) --character 'x'
+    let message = $'($header)($padding)⚠ after-boundary'
+    let report = $'<testsuites><testsuite><testcase name=". / lint:python:ruff"><failure message="($message)">diagnostic</failure></testcase></testsuite></testsuites>'
+    let result = evaluate {required_jobs: [], expected_findings: ['lint:python:ruff'], expected_skipped: []} [{name: 'quality-gate:lint', status: failed, junit: $report}]
+    let reason = $result.jobs | first | get reason
+    assert equal $result.healthy true
+    assert equal (($reason | split row '�' | length) - 1) 1 'truncation must not introduce a replacement character'
+    assert (not ($reason | str contains '⚠'))
+    assert ($reason | str ends-with '[truncated; see GitLab job artifact]')
+}
+
+@test
+def test_cache_diagnostics_are_unhealthy_even_beyond_the_reason_limit [] {
+    let prefix = 0..1 | each { 'x' | fill --width 1024 --character 'x' } | str join
+    let expectation = {required_jobs: ['quality-gate:typecheck'], expected_findings: ['typecheck:python:basedpyright'], expected_skipped: []}
+    for path in ['/builds/project/.cache/quality-gate/uv/archive-v0/bad.py' '.cache/quality-gate/uv/bad.py'] {
+        let message = $'Category: finding ($prefix) Diagnostics: ($path):1: error'
+        let report = $'<testsuites><testsuite><testcase name=". / typecheck:python:basedpyright"><failure message="($message)">diagnostics</failure></testcase></testsuite></testsuites>'
+        let result = evaluate $expectation [{name: 'quality-gate:typecheck', status: failed, junit: $report}]
+        assert equal $result.healthy false
+        assert equal ($result.cache_diagnostics | length) 1
+        assert equal ($result.jobs | first | get category) finding
+        assert (not ($result.jobs | first | get reason | str contains '.cache/quality-gate/')) 'the guard must inspect the full message, not its summary'
+    }
+    let clean = '<testsuites><testsuite><testcase name=". / typecheck:python:basedpyright"><failure message="Category: finding Diagnostics: src/app.py:1: error">diagnostics</failure></testcase></testsuite></testsuites>'
+    let result = evaluate $expectation [{name: 'quality-gate:typecheck', status: failed, junit: $clean}]
+    assert equal $result.healthy true
+    assert equal $result.cache_diagnostics []
+}

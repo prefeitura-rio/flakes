@@ -202,17 +202,22 @@ jobs:
                 mv "$jobs_file.tmp" "$jobs_file"
               done < <(jq -r '.[] | [.id, .name, .status] | @tsv' <<<"$jobs")
 
-              analysis="$(nix --extra-experimental-features 'nix-command flakes' run --inputs-from . nixpkgs#nushell -- \
-                release/canary-analysis.nu evaluate release/canary-expectations.yaml "$project_id" "$jobs_file")"
+              analysis_file="$tmp/analysis-$project_id.json"
+              nix --extra-experimental-features 'nix-command flakes' run --inputs-from . nixpkgs#nushell -- \
+                release/canary-analysis.nu evaluate release/canary-expectations.yaml "$project_id" "$jobs_file" > "$analysis_file"
               jq --arg id "$project_id" --arg name "$project_name" \
-                --argjson analysis "$analysis" \
-                '. += [{project_id: ($id | tonumber), project: $name, analysis: $analysis}]' \
+                --slurpfile analysis "$analysis_file" \
+                'if ($analysis | length) != 1 or ($analysis[0] | type) != "object" then
+                  error("Expected exactly one canary analysis object")
+                else
+                  . += [{project_id: ($id | tonumber), project: $name, analysis: $analysis[0]}]
+                end' \
                 "$results" > "$results.tmp"
               mv "$results.tmp" "$results"
             done < "$pipelines"
 
             jq --arg candidate_ref "$candidate_ref" --arg candidate_sha "$candidate_sha" \
-              '{candidate_ref: $candidate_ref, candidate_sha: $candidate_sha, projects: ., healthy: ([.[].analysis.healthy] | all)}' \
+              '{analysis_version: 2, candidate_ref: $candidate_ref, candidate_sha: $candidate_sha, projects: ., healthy: ([.[].analysis.healthy] | all)}' \
               "$results" | tee canary-analysis.json
 
             {
@@ -220,7 +225,7 @@ jobs:
               echo
               echo "- Candidate: \`$candidate_ref\`"
               echo "- SHA: \`$candidate_sha\`"
-              jq -r '.projects[] | "- \(.project): healthy=\(.analysis.healthy), engine_failures=\(.analysis.engine_failures | length), unexpected_findings=\(.analysis.unexpected_findings | length)"' canary-analysis.json
+              jq -r '.projects[] | "- \(.project): healthy=\(.analysis.healthy), engine_failures=\(.analysis.engine_failures | length), unexpected_findings=\(.analysis.unexpected_findings | length), cache_diagnostics=\(.analysis.cache_diagnostics | length)"' canary-analysis.json
             } >> "$GITHUB_STEP_SUMMARY"
 
           fi
