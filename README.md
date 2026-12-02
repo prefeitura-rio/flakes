@@ -298,6 +298,8 @@ structure, paths and framework resolution; the Quality Gate overwrites its
 mandatory compiler options. Local `tsconfig` exclusions cannot remove files
 from the Quality Gate scope.
 
+The central golangci-lint policy does not enable `misspell`. Its dictionary is English only and flags correct Portuguese words (`protocolos`, `comando`, `argumentos`), which would fail every Portuguese project with no way to fix it, since a project cannot override the central configuration.
+
 Structural lint is additive. The central ast-grep rules always run first. Then the repository's own rules run, if it has `.quality-gate/sgconfig.yaml` or `.quality-gate/rules/`. A repository can add rules but cannot remove the central ones. A generic root `rules/` directory or `sgconfig.yaml` is intentionally ignored.
 
 ### Central exclusions
