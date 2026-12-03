@@ -80,7 +80,6 @@
       "gocyclo",
       "unconvert",
       "unparam",
-      "misspell",
       "whitespace",
       "gosec",
       "nolintlint"

@@ -58,6 +58,9 @@ The real `app-rmi` copy produced 427 findings. The largest groups were
 curated list is materially more actionable than the former `default: all`
 policy, while retaining the most relevant groups.
 
+These counts are historical. The central Go policy later removed `misspell`
+because its English dictionary reports false positives in Portuguese.
+
 ### TypeScript
 
 | Sample | Main findings |
