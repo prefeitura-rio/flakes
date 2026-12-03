@@ -174,6 +174,8 @@ printf "%s" "$FAKE_RESULT" > "$RUNNER_TEMP/kodus-self-test-review.json"
         assert ($summary | str contains '&lt;script&gt;')
         let cloud = with-env ($test_env | update KODUS_API_URL 'https://api.kodus.io') { ^python3 $REVIEW | complete }
         assert ($cloud.exit_code != 0)
+        let old_hostname = with-env ($test_env | update KODUS_API_URL 'https://kodus-api-1.squirrel-regulus.ts.net') { ^python3 $REVIEW | complete }
+        assert ($old_hostname.exit_code != 0) 'the retired API hostname must not be accepted'
         let trial = with-env ($test_env | update FAKE_RESULT '{"ok":true,"data":{"issues":[],"trialInfo":{}}}') { ^python3 $REVIEW | complete }
         assert ($trial.exit_code != 0)
         let rate_limit = with-env ($test_env | update FAKE_RESULT '{"ok":true,"data":{"issues":[],"rateLimit":{}}}') { ^python3 $REVIEW | complete }

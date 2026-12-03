@@ -56,10 +56,9 @@ validated with the GitLab-only Kodus connection.
    Environment must not allow admin bypass. Check organization secrets too;
    `apply.sh` only checks repository and Environment secret names.
 5. Set repository variable `KODUS_SELF_TEST_API_URL` to the approved private
-   HTTPS origin (`https://kodus-api.squirrel-regulus.ts.net` or the documented
-   `kodus-api-1` collision variant). Confirm direct TLS and DNS from a
-   GitHub-hosted runner. The Tailscale action uses a normal network interface;
-   the CLI does not reliably use a userspace HTTP proxy.
+   HTTPS origin `https://kodus-api.squirrel-regulus.ts.net`. Confirm direct
+   TLS and DNS from a GitHub-hosted runner. The Tailscale action uses a normal
+   network interface; the CLI does not reliably use a userspace HTTP proxy.
 6. Review the CLI's transitive npm dependencies and OS/runtime supply chain
    before production. The workflow pins CLI 0.4.22, Node/npm and the SHA-256
    of its generated npm lock, then uses `npm ci` with lifecycle scripts off.

@@ -184,7 +184,7 @@ def main():
     temp = Path(os.environ["RUNNER_TEMP"])
     base, head, number = identity()
     url = urlsplit(os.environ["KODUS_API_URL"])
-    if (url.scheme != "https" or url.hostname not in {"kodus-api.squirrel-regulus.ts.net", "kodus-api-1.squirrel-regulus.ts.net"}
+    if (url.scheme != "https" or url.hostname != "kodus-api.squirrel-regulus.ts.net"
             or url.port not in (None, 443) or url.username or url.password or url.path or url.query or url.fragment):
         raise ValueError("Kodus URL must be the approved private HTTPS API origin")
     if not os.environ.get("KODUS_TEAM_KEY", "").startswith("kodus_") or os.environ.get("KODUS_TOKEN"):
