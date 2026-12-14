@@ -541,6 +541,63 @@ def test-an-npm-workspace-member-uses-the-lockfile-and-node-version-of-the-works
 }
 
 @test
+def test-a-bun-workspace-member-uses-the-lockfile-and-node-version-of-the-workspace-root [] {
+    let root = fixture-repo ts-bun-workspace
+    let outcome = try {
+        seed-node-modules $root
+        let result = run-app $root quality-gate-typescript category typecheck
+        assert equal $result.exit_code 0 $'($result.stdout)\n($result.stderr)'
+        assert equal ($result.checks | get project | uniq) ['packages/lib']
+        assert equal (failed-checks $result | length) 0
+        null
+    } catch {|error|
+        $error.msg
+    }
+    finish $root $outcome
+}
+
+@test
+def test-a-bun-workspace-installs-from-the-frozen-lockfile-and-runs-the-test-script [] {
+    let root = fixture-repo ts-bun-workspace
+    let outcome = try {
+        write-file $root packages/lib/src/index.test.ts "import { expect, test } from \"bun:test\";\nimport { add } from \"./index\";\n\ntest(\"add\", () => {\n  expect(add(1, 2)).toBe(3);\n});\n"
+        commit-all $root
+        let result = run-app $root quality-gate test
+        let output = $'($result.stdout)\n($result.stderr)'
+        assert equal $result.exit_code 0 $output
+        assert equal ($result.checks | select project check failed) [{project: 'packages/lib', check: 'test:typescript:test', failed: false}]
+        assert ($output | str contains 'Running bun install') $output
+        assert ($output | str contains '1 pass') $output
+        assert equal (tree-status $root) '' 'the install and the tests must not change the repository'
+        null
+    } catch {|error|
+        $error.msg
+    }
+    finish $root $outcome
+}
+
+@test
+def test-stale-bun-lockfile-is-an-engine-failure-and-is-never-rewritten [] {
+    let root = fixture-repo ts-bun-workspace
+    let outcome = try {
+        write-file $root packages/util/package.json "{\n  \"name\": \"util\",\n  \"version\": \"1.0.0\",\n  \"private\": true\n}\n"
+        commit-all $root
+        let result = run-app $root quality-gate-typescript category typecheck
+        let output = $'($result.stdout)\n($result.stderr)'
+        assert ($result.exit_code != 0) $output
+        let failures = failed-checks $result
+        assert equal ($failures | get check) [typecheck:typescript:tsc]
+        assert equal ($failures | first | get category) engine
+        assert ($output | str contains 'lockfile is frozen') $output
+        assert equal (tree-status $root) '' 'bun.lock must not be rewritten'
+        null
+    } catch {|error|
+        $error.msg
+    }
+    finish $root $outcome
+}
+
+@test
 def test-the-hook-selects-only-the-project-that-owns-a-changed-file [] {
     let root = fixture-repo python-nested
     let outcome = try {

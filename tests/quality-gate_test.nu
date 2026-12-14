@@ -419,6 +419,156 @@ def test-pnpm-typecheck-requires-a-versioned-package-manager [] {
 }
 
 @test
+def test-bun-typecheck-requires-a-versioned-package-manager-and-a-frozen-lockfile [] {
+    let root = make-fixture
+    try {
+        write-fixture-file $root package.json '{"name":"fixture","private":true}'
+        write-fixture-file $root bun.lock "{\n  \"lockfileVersion\": 2,\n  \"workspaces\": {\n    \"\": {\n      \"name\": \"fixture\",\n    },\n  },\n  \"packages\": {},\n}\n"
+        write-fixture-file $root tsconfig.json '{"compilerOptions":{"strict":true}}'
+        write-fixture-file $root .node-version "26\n"
+        let bin = $root | path join bin
+        let log = $root | path join commands.log
+        write-fake-node $bin 26
+        let result = run-quality-gate-with-env $root {
+            PATH: ($env.PATH | prepend $bin)
+        } typecheck typescript
+        assert ($result.exit_code != 0)
+        assert (($result.stdout + $result.stderr) | str contains 'bun.lock requires package.json packageManager: bun@<version>')
+
+        write-fixture-file $root package.json "{\n  \"name\": \"fixture\",\n  \"private\": true,\n  \"packageManager\": \"bun@1.4.4\"\n}\n"
+        write-fake-tool $bin bun
+        write-project-compiler $root tsc 'echo "$@" >> "$QUALITY_GATE_FAKE_LOG"' --files []
+        let valid = run-quality-gate-with-env $root {
+            PATH: ($env.PATH | prepend $bin)
+            QUALITY_GATE_FAKE_LOG: $log
+        } typecheck typescript
+        assert equal $valid.exit_code 0 $'($valid.stdout)($valid.stderr)'
+        let calls = open --raw $log | lines
+        assert equal ($calls | first) 'install --frozen-lockfile'
+        assert ($calls | any {|line| $line | str starts-with '--noEmit --project' })
+    } catch {|error|
+        rm --recursive --force $root
+        error make {msg: $error.msg}
+    }
+    rm --recursive --force $root
+}
+
+# `bun test` is Bun's own test runner, not the project's `scripts.test`, so a
+# Bun project runs `bun run test`, as npm and pnpm run `run test`.
+@test
+def test-typescript-tests-run-the-test-script-with-the-manager-of-the-lockfile [] {
+    let cases = [
+        {lockfile: package-lock.json, manager: npm, declaration: null, install: 'ci', fix: 'npm test'}
+        {lockfile: pnpm-lock.yaml, manager: pnpm, declaration: 'pnpm@10.0.0', install: 'install --frozen-lockfile', fix: 'pnpm test'}
+        {lockfile: bun.lock, manager: bun, declaration: 'bun@1.4.4', install: 'install --frozen-lockfile', fix: 'bun run test'}
+    ]
+    for case in $cases {
+        let root = make-fixture
+        try {
+            let bin = $root | path join bin
+            let log = $root | path join commands.log
+            let package = {name: 'fixture', private: true, scripts: {test: 'unit'}}
+            let package = if $case.declaration == null { $package } else { $package | insert packageManager $case.declaration }
+            write-fixture-file $root package.json ($package | to json)
+            write-fixture-file $root $case.lockfile "{}\n"
+            write-fixture-file $root tsconfig.json '{"compilerOptions":{"strict":true}}'
+            write-fixture-file $root .node-version "26\n"
+            write-fixture-file $root src/app.test.ts "export {};\n"
+            write-fake-node $bin 26
+            write-executable ($bin | path join $case.manager) ([
+                '#!/bin/sh'
+                'echo "$@" >> "$QUALITY_GATE_FAKE_LOG"'
+                'if [ "$1" = run ] && [ -n "$QUALITY_GATE_FAKE_TEST_FAILURE" ]; then exit 1; fi'
+            ] | str join (char nl))
+            let environment = {PATH: ($env.PATH | prepend $bin), QUALITY_GATE_FAKE_LOG: $log}
+            let passed = run-quality-gate-with-env $root $environment test
+            assert equal $passed.exit_code 0 $'($case.manager): ($passed.stdout)($passed.stderr)'
+            assert equal (open --raw $log | lines) [$case.install 'run test'] $case.manager
+            let failed = run-quality-gate-with-env $root ($environment | insert QUALITY_GATE_FAKE_TEST_FAILURE '1') test
+            assert ($failed.exit_code != 0) $case.manager
+            assert ($failed.stdout | str contains 'Category: `finding`') $'($case.manager): ($failed.stdout)'
+            assert ($failed.stdout | str contains $'How to fix: ($case.fix)') $'($case.manager): ($failed.stdout)'
+        } catch {|error|
+            rm --recursive --force $root
+            error make {msg: $error.msg}
+        }
+        rm --recursive --force $root
+    }
+}
+
+@test
+def test-nuxt-is-prepared-with-the-manager-of-the-lockfile-without-installing-it [] {
+    let cases = [
+        {lockfile: package-lock.json, manager: npm, declaration: null, calls: ['ci' 'exec --no -- nuxt prepare']}
+        {lockfile: pnpm-lock.yaml, manager: pnpm, declaration: 'pnpm@10.0.0', calls: ['install --frozen-lockfile' 'exec nuxt prepare']}
+        {lockfile: bun.lock, manager: bun, declaration: 'bun@1.4.4', calls: ['install --frozen-lockfile' 'x --no-install nuxt prepare']}
+    ]
+    for case in $cases {
+        let root = make-fixture
+        try {
+            let bin = $root | path join bin
+            let log = $root | path join commands.log
+            let package = {name: 'fixture', private: true}
+            let package = if $case.declaration == null { $package } else { $package | insert packageManager $case.declaration }
+            write-fixture-file $root package.json ($package | to json)
+            write-fixture-file $root $case.lockfile "{}\n"
+            write-fixture-file $root nuxt.config.ts "export default {};\n"
+            write-fixture-file $root tsconfig.json '{"compilerOptions":{"strict":true}}'
+            write-fixture-file $root .node-version "26\n"
+            write-fake-node $bin 26
+            write-fake-tool $bin $case.manager
+            write-project-compiler $root vue-tsc 'exit 0' --files []
+            let result = run-quality-gate-with-env $root {
+                PATH: ($env.PATH | prepend $bin)
+                QUALITY_GATE_FAKE_LOG: $log
+            } typecheck typescript
+            assert equal $result.exit_code 0 $'($case.manager): ($result.stdout)($result.stderr)'
+            assert equal (open --raw $log | lines) $case.calls $case.manager
+        } catch {|error|
+            rm --recursive --force $root
+            error make {msg: $error.msg}
+        }
+        rm --recursive --force $root
+    }
+}
+
+@test
+def test-a-stray-bun-lockfile-does-not-change-the-manager-of-an-npm-or-pnpm-project [] {
+    let cases = [
+        {lockfile: package-lock.json, manager: npm, declaration: null, install: 'ci'}
+        {lockfile: pnpm-lock.yaml, manager: pnpm, declaration: 'pnpm@10.0.0', install: 'install --frozen-lockfile'}
+    ]
+    for case in $cases {
+        let root = make-fixture
+        try {
+            let bin = $root | path join bin
+            let log = $root | path join commands.log
+            let package = {name: 'fixture', private: true}
+            let package = if $case.declaration == null { $package } else { $package | insert packageManager $case.declaration }
+            write-fixture-file $root package.json ($package | to json)
+            write-fixture-file $root $case.lockfile "{}\n"
+            write-fixture-file $root bun.lock "{}\n"
+            write-fixture-file $root tsconfig.json '{"compilerOptions":{"strict":true}}'
+            write-fixture-file $root .node-version "26\n"
+            write-fake-node $bin 26
+            write-fake-tool $bin $case.manager
+            write-exit-tool $bin bun 1 'bun must not run'
+            write-project-compiler $root tsc 'exit 0' --files []
+            let result = run-quality-gate-with-env $root {
+                PATH: ($env.PATH | prepend $bin)
+                QUALITY_GATE_FAKE_LOG: $log
+            } typecheck typescript
+            assert equal $result.exit_code 0 $'($case.manager): ($result.stdout)($result.stderr)'
+            assert equal (open --raw $log | lines) [$case.install] $case.manager
+        } catch {|error|
+            rm --recursive --force $root
+            error make {msg: $error.msg}
+        }
+        rm --recursive --force $root
+    }
+}
+
+@test
 def test-format-category-writes-summary-and-junit [] {
     let root = make-fixture
     try {

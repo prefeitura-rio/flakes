@@ -224,7 +224,7 @@ the test execution to the project:
 |---|---|
 | Python | `uv run pytest` |
 | Go | `go test ./...` |
-| TypeScript | the `scripts.test` command through npm or pnpm |
+| TypeScript | the `scripts.test` command through npm, pnpm or Bun (`bun run test`) |
 
 In the GitLab pipeline, `quality-gate:tests` waits for `format`, `lint`,
 `strlint` and `typecheck`. The pre-commit hooks do not run tests. Coverage and
@@ -246,7 +246,7 @@ Projects are found recursively under `QUALITY_GATE_PROJECT_DIR`, which defaults 
 | Go         | `go.mod`                               |
 | TypeScript | `package.json` and `tsconfig.json`     |
 
-Each project is checked on its own, so a monorepo reports one result per project, language and check. A project inside another project of the same language is checked as itself only: its files are not checked again by the project around it, and a change inside it selects it, not the outer one, in the hooks. A workspace member (npm, pnpm or uv) uses the lockfile, `.node-version` and `node_modules` of the workspace root. Inside a Git repository, discovery uses tracked and non-ignored untracked files, so directories such as `tools/` are valid projects while `node_modules`, `.venv`, `dist` and other ignored files are excluded. Outside Git, a short fallback list excludes generated and dependency directories. The command fails when no project is found.
+Each project is checked on its own, so a monorepo reports one result per project, language and check. A project inside another project of the same language is checked as itself only: its files are not checked again by the project around it, and a change inside it selects it, not the outer one, in the hooks. A workspace member (npm, pnpm, Bun or uv) uses the lockfile, `.node-version` and `node_modules` of the workspace root. Inside a Git repository, discovery uses tracked and non-ignored untracked files, so directories such as `tools/` are valid projects while `node_modules`, `.venv`, `dist` and other ignored files are excluded. Outside Git, a short fallback list excludes generated and dependency directories. The command fails when no project is found.
 
 ### Checks
 
@@ -254,7 +254,7 @@ Each project is checked on its own, so a monorepo reports one result per project
 | ---------- | --------------------- | -------------------------------------------- | ------- | -------------------------- | ------------------------------------ |
 | Python     | `ruff format --check` | `ruff check`, `complexipy`                   | ast-grep | `basedpyright`             | `uv run pytest`                      |
 | Go         | `gofumpt`, `goimports` | `golangci-lint`, `go vet`                  | ast-grep | `go build ./...`           | `go test ./...`                      |
-| TypeScript | `oxfmt`               | `oxlint` (React/Next/a11y plugins when applicable) | ast-grep | `tsc`, `vue-tsc` or `nuxt` | `npm test` or `pnpm test` |
+| TypeScript | `oxfmt`               | `oxlint` (React/Next/a11y plugins when applicable) | ast-grep | `tsc`, `vue-tsc` or `nuxt` | `npm test`, `pnpm test` or `bun run test` |
 
 TypeScript handling is framework aware:
 
@@ -272,7 +272,9 @@ TypeScript handling is framework aware:
 - Generated solution-reference configs use the `.quality-gate-tsconfig.*.json`
   name beside the source config and are removed after the check; consumers
   should ignore that pattern.
-- Typecheck and tests need a committed lockfile, `package-lock.json` for npm or `pnpm-lock.yaml` for pnpm. A pnpm lockfile also needs `packageManager: pnpm@<version>` in `package.json`.
+- Typecheck and tests need a committed lockfile: `package-lock.json` for npm, `pnpm-lock.yaml` for pnpm or `bun.lock` for Bun. A pnpm lockfile also needs `packageManager: pnpm@<version>` in `package.json`, and a Bun lockfile `packageManager: bun@<version>`. Bun's old binary `bun.lockb` is not read. In a directory with more than one lockfile, `pnpm-lock.yaml` wins over `package-lock.json`, and both win over `bun.lock`.
+- The dependencies are installed once per lockfile with `npm ci`, `pnpm install --frozen-lockfile` or `bun install --frozen-lockfile`. A lockfile that does not match `package.json` fails the check and is never rewritten.
+- A Bun project runs its tests with `bun run test`. `bun test` would start Bun's own test runner instead of `scripts.test`.
 - Typecheck needs a `.node-version` file, or `QUALITY_GATE_NODE_VERSION`.
 - `quality-gate:tests` requires `scripts.test` in `package.json` for TypeScript projects.
 
@@ -406,6 +408,9 @@ Each project picks its own runtime, so a monorepo can mix versions:
   `.node-version` (or `QUALITY_GATE_NODE_VERSION`) selects the runtime for that
   project's install, typecheck and tests; a major that is not bundled fails with
   an `engine` error instead of silently using another one.
+- **pnpm** and **Bun** are bundled in one version each. `packageManager` in
+  `package.json` names the manager of the lockfile; it does not select another
+  version.
 - **Python** 3.11 to 3.14 are bundled and `uv` may use only those (no
   downloads). `.python-version` or `requires-python` selects the interpreter;
   a version that is not bundled fails with an `engine` error. The Python app is
@@ -431,8 +436,8 @@ The classification follows the tool's exit code, not its text:
 | ruff, ruff format, oxfmt, oxlint, ast-grep, complexipy, basedpyright, `go vet`, `go build` | exit 1 | any other non-zero exit |
 | golangci-lint | exit 1 | exit 3 (it could not run) and anything else |
 | `tsc`, `vue-tsc` | exit 1 or 2 | any other non-zero exit |
-| `pytest`, `go test`, `npm test`, `pnpm test` | any failure | - |
-| `uv sync`, `npm ci`, `pnpm install` | - | any failure |
+| `pytest`, `go test`, `npm test`, `pnpm test`, `bun run test` | any failure | - |
+| `uv sync`, `npm ci`, `pnpm install`, `bun install` | - | any failure |
 | a missing lockfile, `.node-version`, `uv.lock`, project compiler or `scripts.test`, or an invalid `tsconfig.json` | the consumer's configuration | - |
 
 Oxlint reports an invalid configuration with exit 1, so that one message is

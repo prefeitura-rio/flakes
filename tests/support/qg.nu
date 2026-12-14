@@ -59,7 +59,7 @@ export def seed-node-modules [root: path] {
     mkdir $bin
     "#!/bin/sh\nexec tsc \"$@\"\n" | save --force ($bin | path join tsc)
     ^chmod +x ($bin | path join tsc)
-    let lockfile = if ($root | path join pnpm-lock.yaml | path exists) { 'pnpm-lock.yaml' } else { 'package-lock.json' }
+    let lockfile = [pnpm-lock.yaml package-lock.json bun.lock] | where {|name| $root | path join $name | path exists } | first
     let fingerprint = [
         (open --raw ($root | path join package.json))
         (open --raw ($root | path join $lockfile))
