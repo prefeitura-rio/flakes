@@ -88,7 +88,7 @@ in
       quality-gate-typescript = languageHook {
         name = "quality-gate:typescript";
         language = "typescript";
-        files = "\\.(ts|tsx|mts|cts|vue)$|(^|/)(package\\.json|tsconfig\\.json|pnpm-lock\\.yaml|package-lock\\.json)$";
+        files = "\\.(ts|tsx|mts|cts|vue)$|(^|/)(package\\.json|tsconfig\\.json|pnpm-lock\\.yaml|package-lock\\.json|bun\\.lock)$";
       };
     };
 

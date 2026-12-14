@@ -1,0 +1,16 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "corpus-bun-workspace",
+    },
+    "packages/lib": {
+      "name": "lib",
+      "version": "1.0.0",
+    },
+  },
+  "packages": {
+    "lib": ["lib@workspace:packages/lib"],
+  }
+}

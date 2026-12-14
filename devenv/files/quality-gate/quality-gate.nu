@@ -284,7 +284,7 @@ def finding-description [name: string]: nothing -> string {
         'oxlint' => 'TypeScript lint reported issues. Review the rule and location below.'
         'basedpyright' => 'Python typecheck reported errors. Review the diagnostics below.'
         'tsc' | 'vue-tsc' => 'TypeScript typecheck reported errors. Review the diagnostics below.'
-        'uv pytest' | 'npm test' | 'pnpm test' => 'The project test command did not pass. Review the diagnostics below.'
+        'uv pytest' | 'npm test' | 'pnpm test' | 'bun run test' => 'The project test command did not pass. Review the diagnostics below.'
         _ => (if ($name | str ends-with 'ast-grep rules') {
             'Structural checks reported issues. Review the rule guidance and location below.'
         } else {
@@ -330,7 +330,7 @@ def run-check [
         } else {
             'engine'
         }
-        let explanation = if $category == engine and $name in ['uv sync' 'npm ci' 'pnpm install'] {
+        let explanation = if $category == engine and $name in ['uv sync' 'npm ci' 'pnpm install' 'bun install'] {
             'Dependency installation did not complete. Check the execution environment and diagnostics below.'
         } else if $category == engine {
             'The command could not complete. Check the execution environment and diagnostics below.'
@@ -508,8 +508,8 @@ def exclusion-arguments [flag: string]: nothing -> list<string> {
 }
 
 # Directories from `start` up to the repository root, nearest first. A member of
-# an npm, pnpm or uv workspace has no lockfile, `.node-version` or `node_modules`
-# of its own, so these are looked up towards the root.
+# an npm, pnpm, Bun or uv workspace has no lockfile, `.node-version` or
+# `node_modules` of its own, so these are looked up towards the root.
 def ancestor-directories [start: path]: nothing -> list<path> {
     let root = quality-gate-root
     mut current = $start | path expand
@@ -918,25 +918,33 @@ def go-packages []: nothing -> list<string> {
     | get package
 }
 
+# In a directory with more than one lockfile, pnpm-lock.yaml wins over
+# package-lock.json and both win over bun.lock, so a stray bun.lock never
+# changes how an npm or pnpm project is installed.
 def node-lockfile [start: path = .]: nothing -> oneof<path, nothing> {
-    find-up ($start | path expand) [pnpm-lock.yaml package-lock.json]
+    find-up ($start | path expand) [pnpm-lock.yaml package-lock.json bun.lock]
 }
 
 def node-manager []: nothing -> string {
     let lockfile = node-lockfile
     if $lockfile == null {
-        error make {msg: 'finding: No lockfile found. Commit package-lock.json (npm) or pnpm-lock.yaml (pnpm), at the project or at its workspace root.'}
+        error make {msg: 'finding: No lockfile found. Commit package-lock.json (npm), pnpm-lock.yaml (pnpm) or bun.lock (Bun), at the project or at its workspace root.'}
     }
-    if ($lockfile | path basename) == 'pnpm-lock.yaml' {
+    let name = $lockfile | path basename
+    let manager = match $name {
+        'pnpm-lock.yaml' => 'pnpm'
+        'bun.lock' => 'bun'
+        _ => 'npm'
+    }
+    if $manager != npm {
         let package = open ($lockfile | path dirname | path join package.json)
         let declaration = ($package.packageManager? | default '')
-        if (($declaration | describe) != string) or not ($declaration =~ '^pnpm@[0-9]+(\.[0-9]+)*(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$') {
-            error make {msg: 'finding: pnpm-lock.yaml requires package.json packageManager: pnpm@<version>.'}
+        let pattern = '^' + $manager + '@[0-9]+(\.[0-9]+)*(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+        if (($declaration | describe) != string) or not ($declaration =~ $pattern) {
+            error make {msg: $'finding: ($name) requires package.json packageManager: ($manager)@<version>.'}
         }
-        'pnpm'
-    } else {
-        'npm'
     }
+    $manager
 }
 
 def node-project []: nothing -> bool {
@@ -969,8 +977,10 @@ def install-node-dependencies []: nothing -> nothing {
     try {
         if $manager == npm {
             run-check 'npm ci' npm [ci] --finding-codes [] --record-on-failure
-        } else {
+        } else if $manager == pnpm {
             run-check 'pnpm install' pnpm [install --frozen-lockfile] --finding-codes [] --record-on-failure
+        } else {
+            run-check 'bun install' bun [install --frozen-lockfile] --finding-codes [] --record-on-failure
         }
         mkdir ($lock_directory | path join node_modules)
         $fingerprint | save --force $marker
@@ -1131,8 +1141,10 @@ def typescript-typecheck [] {
     if $framework == nuxt {
         if $manager == npm {
             run-check 'nuxt prepare' npm [exec --no -- nuxt prepare]
-        } else {
+        } else if $manager == pnpm {
             run-check 'nuxt prepare' pnpm [exec nuxt prepare]
+        } else {
+            run-check 'nuxt prepare' bun [x --no-install nuxt prepare]
         }
     }
     let configs = (typescript-quality-configs $binary)
@@ -1293,8 +1305,10 @@ def test-typescript [] {
         let manager = node-manager
         if $manager == npm {
             run-check 'npm test' npm [run test] --any-failure-is-finding
-        } else {
+        } else if $manager == pnpm {
             run-check 'pnpm test' pnpm [run test] --any-failure-is-finding
+        } else {
+            run-check 'bun run test' bun [run test] --any-failure-is-finding
         }
     }
 }
@@ -1534,7 +1548,11 @@ def check-fix [directory: path, verb: string, language: string, check: string]: 
         [typecheck typescript tsc] => 'Fix the reported type errors, then run `qg typecheck typescript`'
         [test python pytest] => 'uv run pytest'
         [test go test] => 'go test ./...'
-        [test typescript test] => (if ((node-lockfile $directory | default '' | path basename) == 'pnpm-lock.yaml') { 'pnpm test' } else { 'npm test' })
+        [test typescript test] => (match (node-lockfile $directory | default '' | path basename) {
+            'pnpm-lock.yaml' => 'pnpm test'
+            'bun.lock' => 'bun run test'
+            _ => 'npm test'
+        })
         _ => 'See the quality-gate task output above.'
     }
 }

@@ -11,7 +11,7 @@ canary uses to reject engine failures. Successful checks are `none`.
 | --- | --- | --- |
 | Policy, type, formatting or compilation errors | Usually `finding` | Tool-specific exit codes cannot identify every root cause. |
 | Missing lockfile, declared Node version, project compiler or test script | `finding` | Explicit consumer configuration checks. |
-| `uv sync`, `npm ci` or `pnpm install` fails | `engine` | All nonzero exits, including errors caused by project configuration. |
+| `uv sync`, `npm ci`, `pnpm install` or `bun install` fails | `engine` | All nonzero exits, including errors caused by project configuration. |
 | Oxlint reports a bad central configuration | `engine` | The known error message overrides exit 1. |
 | Other unexpected tool exit or an uncaught runner exception | Usually `engine` | Test runners classify any nonzero exit as `finding`. |
 | Test runner reports a failing test | `finding` | A runner exit does not distinguish an assertion from an infrastructure failure. |

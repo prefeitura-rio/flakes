@@ -81,6 +81,7 @@
               golangci-lint
             ];
             typescript = with pkgs; [
+              bun
               nodejs_24
               oxfmt
               oxlint
