@@ -1,5 +1,5 @@
 version: 1
-latest: "quality-gate-v1.0.3"
-previous: ""
+latest: "quality-gate-v1.1.0"
+previous: "quality-gate-v1.0.3"
 bake_days: 3
 issue_assignee: vitorco7
